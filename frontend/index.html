@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>訂票系統前端範例</title>
+<h1>活動列表</h1>
+<p id="status" role="status" aria-live="polite"></p>
+<ul id="events"></ul>
+<h2>我的訂單</h2>
+<ul id="bookings"></ul>
+<script>
+const BASE = "http://localhost:8000";
+const TOKEN = "alice-token"; // 僅供教學：前端原始碼裡的任何東西，使用者都看得到
+const pendingKeys = {};      // 結果不明的訂票要沿用同一個 key
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class ApiError extends Error {
+  constructor(status, problem) {
+    super(problem?.detail ?? `HTTP ${status}`);
+    this.status = status;
+    this.code = problem?.code;
+  }
+}
+
+async function api(path, { method = "GET", body, idempotencyKey, timeout = 5000, retries = 2 } = {}) {
+  const headers = { Authorization: `Bearer ${TOKEN}` };
+  if (body) headers["Content-Type"] = "application/json";
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+  // 只有重送也不會產生副作用的請求才自動重試
+  const attempts = method === "GET" || idempotencyKey ? retries + 1 : 1;
+
+  for (let i = 1; ; i++) {
+    try {
+      const res = await fetch(BASE + path, {
+        method,
+        headers,
+        body: body && JSON.stringify(body),
+        signal: AbortSignal.timeout(timeout),
+      });
+      // fetch 收到 4xx、5xx 不會 throw，要自己看 res.ok
+      if (res.ok) return await res.json();
+      throw new ApiError(res.status, await res.json().catch(() => null));
+    } catch (err) {
+      // 4xx 重送結果一樣；5xx、逾時、斷線才值得再試
+      const retryable = !(err instanceof ApiError) || err.status >= 500;
+      if (!retryable || i >= attempts) throw err;
+      await sleep(500 * 2 ** (i - 1) + Math.random() * 200);
+    }
+  }
+}
+
+function describe(err) {
+  if (err instanceof ApiError) {
+    return err.status >= 500 ? "伺服器出錯，請稍後再試" : err.message;
+  }
+  if (err.name === "TimeoutError") return "伺服器回應逾時";
+  return "連不上伺服器（也可能是被 CORS 擋下，請看 Console）";
+}
+
+function row(text, label, onClick) {
+  const li = document.createElement("li");
+  const button = document.createElement("button");
+  button.textContent = label;
+  button.onclick = async () => {
+    button.disabled = true; // 避免連點
+    await onClick();
+    button.disabled = false;
+  };
+  li.append(text + " ", button); // 用文字節點，不用 innerHTML，避免 XSS
+  return li;
+}
+
+async function refresh() {
+  const [events, mine] = await Promise.all([api("/v1/events"), api("/v1/me/bookings?size=50")]);
+  $("events").replaceChildren(...events.items.map((e) =>
+    row(`${e.name}（剩 ${e.remaining}）`, "訂 1 張", () => book(e.id))));
+  $("bookings").replaceChildren(...mine.items.map((b) => {
+    const li = row(`#${b.id} 活動 ${b.event_id} × ${b.quantity}：${b.status}`, "取消", () => cancel(b.id));
+    if (b.status === "cancelled") li.querySelector("button").remove();
+    return li;
+  }));
+}
+
+async function run(loading, action, done) {
+  $("status").textContent = loading;
+  let message = done;
+  try {
+    await action();
+  } catch (err) {
+    message = describe(err);
+  }
+  try {
+    await refresh();
+  } catch (err) {
+    message = describe(err);
+  }
+  $("status").textContent = message;
+}
+
+function book(eventId) {
+  return run("訂票中…", async () => {
+    pendingKeys[eventId] ??= crypto.randomUUID();
+    try {
+      await api("/v1/bookings", {
+        method: "POST",
+        body: { event_id: eventId, quantity: 1 },
+        idempotencyKey: pendingKeys[eventId],
+      });
+      delete pendingKeys[eventId];
+    } catch (err) {
+      // 4xx 代表伺服器明確拒絕；其他情況不知道成不成功，保留 key
+      if (err instanceof ApiError && err.status < 500) delete pendingKeys[eventId];
+      throw err;
+    }
+  }, "訂票成功");
+}
+
+function cancel(id) {
+  return run("取消中…", () => api(`/v1/bookings/${id}/cancel`, { method: "POST" }), "已取消");
+}
+
+run("載入中…", async () => {}, "");
+</script>
+</html>
